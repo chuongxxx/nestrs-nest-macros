@@ -1,0 +1,22 @@
+[package]
+name = "nestrs-nest-macros"
+version = "0.2.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/nestrust/nestrs-nest-macros"
+homepage = "https://github.com/nestrust/nestrs-nest-macros"
+documentation = "https://docs.rs/nestrs-nest-macros"
+readme = "README.md"
+description = "Native compile-time Nest Core registration macros"
+
+[lib]
+name = "nest_macros"
+proc-macro = true
+path = "index.rs"
+
+[dependencies]
+heck = "0.5"
+proc-macro2 = "1"
+syn = { version = "2.0", features = ["full", "fold"] }
+quote = "1.0"
