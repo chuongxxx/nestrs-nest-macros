@@ -15,6 +15,12 @@ mod parser;
 #[path = "provider.rs"]
 mod provider;
 mod specialization;
+#[path="decorators/socket-gateway.decorator.rs"]
+mod socket_gateway;
+#[proc_macro_attribute]
+pub fn WebSocketGateway(args:TokenStream,input:TokenStream)->TokenStream{
+    expand(conditional::expand(args,input,socket_gateway::expand))
+}
 
 fn expand(result: Result<TokenStream, String>) -> TokenStream {
     result.unwrap_or_else(|message| {

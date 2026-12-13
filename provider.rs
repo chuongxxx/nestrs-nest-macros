@@ -15,7 +15,24 @@ fn injection_token(args: &[proc_macro::TokenTree]) -> ParseResult<String> {
             code(&tokens(quote::quote!(#expression).into()))
         ));
     }
-    Err("Inject accepts a string literal or token = InjectionToken expression".into())
+    if syn::parse::<syn::TypePath>(stream(args)).is_ok() {
+        return Ok(crate::module_impl::injection_token(&code(args)));
+    }
+    Err("Inject accepts a type, string, token constant or token = InjectionToken expression".into())
+}
+
+fn injected_value(ty: &str, source: &str, optional: bool, missing: &str, mismatch: &str) -> ParseResult<String> {
+    let parsed = syn::parse_str::<syn::Type>(ty).map_err(|error| error.to_string())?;
+    let unwrap = if matches!(parsed, syn::Type::TraitObject(_)) {
+        format!("(*value.downcast::<::std::sync::Arc<{ty}>>().map_err(|_| {mismatch:?}.to_owned())?).clone()")
+    } else {
+        format!("value.downcast::<{ty}>().map_err(|_| {mismatch:?}.to_owned())?")
+    };
+    Ok(if optional {
+        format!("match {source} {{ Some(value) => Some({unwrap}), None => None }}")
+    } else {
+        format!("{{ let value = ({source}).ok_or_else(|| {missing:?}.to_owned())?; {unwrap} }}")
+    })
 }
 
 pub fn expand(
@@ -23,6 +40,10 @@ pub fn expand(
     input: TokenStream,
     is_controller: bool,
 ) -> ParseResult<TokenStream> {
+    expand_with_registration(args,input,is_controller,"")
+}
+
+pub fn expand_with_registration(args:TokenStream,input:TokenStream,is_controller:bool,registration_hook:&str)->ParseResult<TokenStream>{
     let mut options = options(args, is_controller.then_some("path"))?;
     let scope = options
         .remove("scope")
@@ -51,6 +72,7 @@ pub fn expand(
         },
     };
     let metadata_parents = take_list(&mut options, "metadata_from")?;
+    let parent_constructor = options.remove("constructor_from").map(|tokens| code(&tokens));
     let parent_setup = if metadata_parents.is_empty() {
         String::new()
     } else {
@@ -87,6 +109,12 @@ pub fn expand(
                         .map_err(|_| "invalid class enhancer list")?,
                 ),
             );
+        } else if is_controller && attr.name == "CrudResource" {
+            syn::parse::<syn::Expr>(stream(&attr.args))
+                .map_err(|error| format!("CrudResource expects a resource expression: {error}"))?;
+            if options.insert("crud".into(), attr.args.clone()).is_some() {
+                return Err("duplicate CrudResource".into());
+            }
         } else if attr.name == "set_metadata" {
             metadata.push(metadata_entry(&attr.args, None)?);
         } else if attr.name == "version"
@@ -102,7 +130,7 @@ pub fn expand(
         let consumes_attribute = matches!(
             attr.name.as_str(),
             "use_guards" | "use_pipes" | "use_interceptors" | "use_filters" | "set_metadata"
-        ) || (attr.name == "version" && is_controller);
+        ) || (matches!(attr.name.as_str(), "version" | "CrudResource") && is_controller);
         if !consumes_attribute {
             retained.extend(attr.original.clone());
         }
@@ -132,15 +160,16 @@ pub fn expand(
     } else {
         (input, None)
     };
-    let (registration_type, clean, methods, public_methods) = if is_struct {
+    let (registration_type, clean, methods, public_methods, missing_parameter) = if is_struct {
         (
             RegistrationType::from_struct(input.clone())?,
             input,
             Vec::new(),
             Vec::new(),
+            None,
         )
     } else {
-        parse_impl(input, infer_lifecycle)?
+        parse_impl(input, infer_lifecycle, parent_constructor.is_none())?
     };
     let ty = &registration_type.ty;
     for method in &methods {
@@ -163,9 +192,16 @@ pub fn expand(
     } else {
         String::new()
     };
-    let metadata = metadata.join(",");
     let lifecycle = lifecycle(&methods, &registration_type)?;
-    let properties = properties(&methods, &registration_type)?.join(",");
+    let mut property_specs = properties(&methods, &registration_type)?;
+    let mut prototype_setup = String::new();
+    if let Some(fields) = &field_constructor {
+        property_specs.extend(fields.properties.iter().cloned());
+        if !fields.properties.is_empty() && fields.dependencies.is_empty() {
+            prototype_setup = format!(".withPropertyPrototype::<Self>(|| {})", fields.expression);
+        }
+    }
+    let properties = property_specs.join(",");
     let constructors = methods
         .iter()
         .filter(|m| m.attrs.iter().any(|a| a.name == "inject"))
@@ -173,6 +209,23 @@ pub fn expand(
     if constructors.len() > 1 {
         return Err("only one #[inject] constructor is supported".into());
     }
+    if let Some(parent) = &parent_constructor {
+        syn::parse_str::<syn::Type>(parent).map_err(|e| e.to_string())?;
+        if !constructors.is_empty() || field_constructor.is_some() {
+            return Err("constructor_from cannot be combined with a local injection constructor".into());
+        }
+        if parent == ty {
+            return Err("constructor_from cannot refer to the same type".into());
+        }
+    } else if constructors.is_empty() && field_constructor.is_none() {
+        if let Some(index) = missing_parameter {
+                metadata.push(format!(r#"::nest_core::interfaces::module_definition_interface::NativeMetadataEntry {{
+                    key: "nest:missing_constructor_param".into(), method: None,
+                    value: ::nest_core::common::MetadataValue::Number({index}f64)
+                }}"#));
+        }
+    }
+    let metadata = metadata.join(",");
     let mut dependencies = Vec::new();
     let mut values = Vec::new();
     let call = if let Some(ctor) = constructors.first() {
@@ -202,6 +255,11 @@ pub fn expand(
             let inner = wrapped_type(&p.ty, "Option");
             let optional = inner.is_some();
             validate_optional(&p.attrs, optional)?;
+            let declared = if attr_one(&p.attrs, "inject")?.is_some() {
+                ".selfDeclared()"
+            } else {
+                ""
+            };
             if let Some(forward) = wrapped_type(inner.as_deref().unwrap_or(&p.ty), "ForwardRef") {
                 let (dependency, convert) = deferred_dependency(
                     &forward,
@@ -209,7 +267,7 @@ pub fn expand(
                     optional,
                     "__nest_args.next().flatten()",
                 )?;
-                dependencies.push(dependency);
+                dependencies.push(format!("{dependency}{declared}"));
                 values.push(convert);
                 continue;
             }
@@ -221,17 +279,13 @@ pub fn expand(
                 if let Some(a) = attr_one(&p.attrs, "inject")?.filter(|a| !a.args.is_empty()) {
                     injection_token(&a.args)?
                 } else {
-                    format!("InjectionToken::of::<{dependency_type}>()")
+                    format!("InjectionToken::reflected::<{dependency_type}>()")
                 };
             let kind = if optional { "optional" } else { "required" };
-            dependencies.push(format!("DependencySpec::{kind}({token})"));
+            dependencies.push(format!("DependencySpec::{kind}({token}){declared}"));
             let mismatch = format!("dependency {i} for {ty}: expected {dependency_type}");
             let missing = format!("dependency {i} for {ty} is missing");
-            if optional {
-                values.push(format!("match __nest_args.next().flatten() {{ Some(v) => Some(v.downcast::<{dependency_type}>().map_err(|_| {mismatch:?}.to_owned())?), None => None }}"));
-            } else {
-                values.push(format!("__nest_args.next().flatten().ok_or_else(|| {missing:?}.to_owned())?.downcast::<{dependency_type}>().map_err(|_| {mismatch:?}.to_owned())?"));
-            }
+            values.push(injected_value(&dependency_type, "__nest_args.next().flatten()", optional, &missing, &mismatch)?);
         }
         format!(
             "{}{}{}",
@@ -248,7 +302,7 @@ pub fn expand(
         "<Self as ::std::default::Default>::default()".into()
     };
     let route_setup = if is_controller {
-        let has_http = methods.iter().any(|m| {
+        let has_http = options.contains_key("crud") || methods.iter().any(|m| {
             m.attrs
                 .iter()
                 .any(|a| controller_impl::VERBS.contains(&a.name.as_str()))
@@ -313,11 +367,29 @@ pub fn expand(
         "let mut __nest_args = __nest_args.into_iter();".to_owned()
     };
     let (impl_generics, where_clause) = registration_type.impl_parts_with_defaults(
-        constructors.is_empty() && field_constructor.is_none(),
+        constructors.is_empty() && field_constructor.is_none() && parent_constructor.is_none(),
         field_constructor
             .as_ref()
             .map_or(&[][..], |fields| fields.defaults.as_slice()),
     );
+    let construction = if let Some(parent) = parent_constructor {
+        format!(r#"
+            let mut constructor = ::nest_core::injector::injector::Injector::getConstructorOwner::<{parent}>()
+                .inherited::<{parent}, Self>();
+            constructor.properties.extend(Vec::<::nest_core::injector::instance_wrapper::PropertyDependencySpec>::from([{properties}]));
+        "#)
+    } else {
+        format!(r#"
+            let constructor = NativeConstructor {{
+                dependencies: vec![{deps}], properties: vec![{properties}],
+                factory: ::std::sync::Arc::new(|__nest_args| Box::pin(async move {{
+                    {arg_init}
+                    let instance: Self = {call};
+                    Ok(::std::sync::Arc::new(instance) as Instance)
+                }})),
+            }};
+        "#, deps = dependencies.join(","))
+    };
     let generated = format!(
         r#"
         impl {impl_generics} ::nest_core::interfaces::module_definition_interface::NativeInjectable for {ty} {where_clause} {{
@@ -325,23 +397,16 @@ pub fn expand(
                 use ::nest_core::injector::instance_wrapper::{{DependencySpec, InjectionToken, Instance, NativeConstructor, Scope}};
                 use ::nest_core::injector::module::ProviderRegistration;
                 use ::nest_core::interfaces::module_definition_interface::NativeProvider;
+                {registration_hook}
                 let registration = ProviderRegistration::class::<Self>(::std::any::type_name::<Self>(), Scope::{scope}, {durable});
-                let constructor = NativeConstructor {{
-                    dependencies: vec![{deps}], properties: vec![{properties}],
-                    factory: ::std::sync::Arc::new(|__nest_args| Box::pin(async move {{
-                        {arg_init}
-                        let instance: Self = {call};
-                        Ok(::std::sync::Arc::new(instance) as Instance)
-                    }})),
-                }};
-                let provider = NativeProvider::new(registration).with_constructor(constructor){parent_setup}.with_metadata(vec![{metadata}]){method_setup};
+                {construction}
+                let provider = NativeProvider::new(registration).with_constructor(constructor){parent_setup}.with_metadata(vec![{metadata}]){method_setup}{prototype_setup};
                 {lifecycle}
                 {route_setup}
                 provider
             }}
         }}
-    "#,
-        deps = dependencies.join(",")
+    "#
     );
     let marker = if is_controller {
         format!(
@@ -355,6 +420,7 @@ pub fn expand(
 
 struct FieldConstructor {
     dependencies: Vec<String>,
+    properties: Vec<String>,
     expression: String,
     defaults: Vec<syn::Type>,
 }
@@ -370,6 +436,7 @@ fn struct_constructor(input: TokenStream) -> ParseResult<(TokenStream, Option<Fi
     let mut defaults = Vec::new();
     let mut values = Vec::new();
     let mut selected = false;
+    let mut properties = Vec::new();
     for (index, field) in item.fields.iter_mut().enumerate() {
         let mut attr_tokens = TokenStream::new();
         for attr in &field.attrs {
@@ -390,11 +457,13 @@ fn struct_constructor(input: TokenStream) -> ParseResult<(TokenStream, Option<Fi
         if injection.is_some() || optional_attr.is_some() {
             selected = true;
             let ty = tokens(field.ty.to_token_stream().into());
-            let optional_ty = wrapped_type(&ty, "Option");
+            let cell = wrapped_type(&ty, "OnceLock");
+            let field_ty = cell.as_deref().unwrap_or(&ty);
+            let optional_ty = wrapped_type(field_ty, "Option");
             let optional = optional_ty.is_some();
             validate_optional(&attrs, optional)?;
-            let target = optional_ty.as_deref().unwrap_or(&ty);
-            let source = "__nest_args.next().flatten()";
+            let target = optional_ty.as_deref().unwrap_or(field_ty);
+            let source = if cell.is_some() { "value" } else { "__nest_args.next().flatten()" };
             let (dependency, conversion) = if let Some(forward) = wrapped_type(target, "ForwardRef")
             {
                 deferred_dependency(&forward, &attrs, optional, source)?
@@ -403,24 +472,33 @@ fn struct_constructor(input: TokenStream) -> ParseResult<(TokenStream, Option<Fi
                 let token = if let Some(attr) = injection.filter(|a| !a.args.is_empty()) {
                     injection_token(&attr.args)?
                 } else {
-                    format!("InjectionToken::of::<{dep}>()")
+                    format!("InjectionToken::reflected::<{dep}>()")
                 };
                 let kind = if optional { "optional" } else { "required" };
                 let mismatch = format!("injected field {index} has wrong type; expected {dep}");
                 let missing = format!("injected field {index} missing");
-                let convert = if optional {
-                    format!(
-                        "match {source} {{ Some(value) => Some(value.downcast::<{dep}>().map_err(|_| {mismatch:?}.to_owned())?), None => None }}"
-                    )
-                } else {
-                    format!(
-                        "({source}).ok_or_else(|| {missing:?}.to_owned())?.downcast::<{dep}>().map_err(|_| {mismatch:?}.to_owned())?"
-                    )
-                };
+                let convert = injected_value(&dep, source, optional, &missing, &mismatch)?;
                 (format!("DependencySpec::{kind}({token})"), convert)
             };
-            dependencies.push(dependency);
-            value.push_str(&conversion);
+            let dependency = if injection.is_some() {
+                format!("{dependency}.selfDeclared()")
+            } else {
+                dependency
+            };
+            if cell.is_some() {
+                let key = field.ident.as_ref().map(ToString::to_string).unwrap_or_else(|| index.to_string());
+                properties.push(format!(r#"::nest_core::injector::instance_wrapper::PropertyDependencySpec {{
+                    key: {key:?}.to_owned(), dependency: {dependency},
+                    setter: ::std::sync::Arc::new(|instance, value| {{
+                        let target = instance.downcast_ref::<Self>().ok_or("property target type mismatch")?;
+                        target.{key}.set({conversion}).map_err(|_| "property already initialized".to_owned())
+                    }})
+                }}"#));
+                value.push_str("::std::sync::OnceLock::new()");
+            } else {
+                dependencies.push(dependency);
+                value.push_str(&conversion);
+            }
             field.attrs.retain(|attr| {
                 !matches!(attribute_name(attr.path()).as_str(), "inject" | "optional")
             });
@@ -446,6 +524,7 @@ fn struct_constructor(input: TokenStream) -> ParseResult<(TokenStream, Option<Fi
         item.into_token_stream().into(),
         Some(FieldConstructor {
             dependencies,
+            properties,
             expression,
             defaults,
         }),
@@ -583,18 +662,10 @@ fn properties(
                 if let Some(a) = attr_one(&p.attrs, "inject")?.filter(|a| !a.args.is_empty()) {
                     injection_token(&a.args)?
                 } else {
-                    format!("InjectionToken::of::<{dep}>()")
+                    format!("InjectionToken::reflected::<{dep}>()")
                 };
             let kind = if optional { "optional" } else { "required" };
-            let convert = if optional {
-                format!(
-                    "match value {{ Some(v)=>Some(v.downcast::<{dep}>().map_err(|_| \"property dependency type mismatch\".to_owned())?), None=>None }}"
-                )
-            } else {
-                format!(
-                    "value.ok_or_else(|| \"property dependency missing\".to_owned())?.downcast::<{dep}>().map_err(|_| \"property dependency type mismatch\".to_owned())?"
-                )
-            };
+            let convert = injected_value(&dep, "value", optional, "property dependency missing", "property dependency type mismatch")?;
             (format!("DependencySpec::{kind}({token})"), convert)
         };
         let name = &method.name;
@@ -633,7 +704,7 @@ fn deferred_dependency(
     let token = if let Some(a) = attr_one(attrs, "inject")?.filter(|a| !a.args.is_empty()) {
         injection_token(&a.args)?
     } else {
-        format!("InjectionToken::of::<{ty}>()")
+        format!("InjectionToken::reflected::<{ty}>()")
     };
     let kind = if optional {
         "optionalForwardRef"

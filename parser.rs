@@ -91,7 +91,18 @@ pub fn split_enhancers(t: &[TokenTree]) -> ParseResult<Vec<Tokens>> {
                 entry.extend(tokens(quote!(#name(#ty)).into()));
             } else {
                 let expression: syn::Expr = input.parse()?;
-                entry.extend(tokens(expression.into_token_stream().into()));
+                // Bare class paths use the same DI registration as Di(T).
+                // Calls, constants and local bindings remain value expressions.
+                let class = matches!(&expression, syn::Expr::Path(path)
+                    if path.qself.is_none() && path.path.segments.last().is_some_and(|segment| {
+                        let name = segment.ident.to_string();
+                        name.starts_with(char::is_uppercase) && name.chars().any(char::is_lowercase)
+                    }));
+                if class {
+                    entry.extend(tokens(quote!(Di(#expression)).into()));
+                } else {
+                    entry.extend(tokens(expression.into_token_stream().into()));
+                }
             }
             result.push(entry);
             if input.is_empty() {
@@ -122,12 +133,21 @@ pub fn options(
     positional: Option<&str>,
 ) -> ParseResult<BTreeMap<String, Tokens>> {
     let mut map = BTreeMap::new();
-    for part in split(&tokens(args)) {
-        let (key, val) = if part.len() >= 3 && punct(&part[1], '=') {
+    let mut entries = tokens(args);
+    if let [one] = entries.as_slice()
+        && let Some(object) = group(one, Delimiter::Brace)
+    {
+        entries = tokens(object.stream());
+    }
+    for part in split(&entries) {
+        let (key, val) = if part.len() >= 3 && (punct(&part[1], '=')
+            || (punct(&part[1], ':') && !punct(&part[2], ':'))) {
             let TokenTree::Ident(k) = &part[0] else {
                 return Err("expected option name".into());
             };
             (k.to_string(), part[2..].to_vec())
+        } else if positional == Some("path") && matches!(part.as_slice(), [TokenTree::Ident(k)] if k.to_string().chars().any(char::is_uppercase)) {
+            ("path".into(), part)
         } else if let [TokenTree::Ident(k)] = part.as_slice() {
             (k.to_string(), vec![])
         } else if let Some(k) = positional {
@@ -186,10 +206,11 @@ fn decorator_name(name: &str) -> &str {
         "UsePipes" => "use_pipes",
         "UseInterceptors" => "use_interceptors",
         "UseFilters" => "use_filters",
-        "SetMetadata" => "set_metadata",
+        "SetMetadata" | "Roles" | "ReadPermission" | "WritePermission"
+        | "ModifyPermission" | "DeletePermission" => "set_metadata",
         "Redirect" => "redirect",
         "Render" => "render",
-        "Inject" => "inject",
+        "Inject" | "InjectRepository" => "inject",
         "Instantiate" => "instantiate",
         "Optional" => "optional",
         "Global" => "global",
@@ -307,7 +328,12 @@ pub fn attributes(t: &[TokenTree]) -> ParseResult<(Vec<Attribute>, usize)> {
                 | "host"
                 | "custom"
         );
-        let args = match meta {
+        let custom_metadata = meta.path().get_ident().filter(|id|
+            matches!(id.to_string().as_str(), "Roles" | "ReadPermission" | "WritePermission"
+                | "ModifyPermission" | "DeletePermission")).cloned();
+        let repository = name == "inject" && meta.path().segments.last()
+            .is_some_and(|segment| segment.ident == "InjectRepository");
+        let mut args = match meta {
             syn::Meta::Path(_) => vec![],
             syn::Meta::List(list) if matches!(list.delimiter, syn::MacroDelimiter::Paren(_)) => {
                 tokens(list.tokens.into())
@@ -319,6 +345,26 @@ pub fn attributes(t: &[TokenTree]) -> ParseResult<(Vec<Attribute>, usize)> {
             }
             _ => vec![],
         };
+        if let Some(function) = custom_metadata {
+            // These are application functions returning NativeMetadataEntry.
+            // Missing permissions must be a compile error, never a no-op.
+            args = tokens(format!("{function}({})", code(&args))
+                .parse::<TokenStream>().map_err(|e| e.to_string())?);
+        }
+        if repository {
+            let parts = split(&args);
+            let [entity, rest @ ..] = parts.as_slice() else {
+                return Err("InjectRepository requires an entity type".into());
+            };
+            syn::parse::<syn::Type>(stream(entity)).map_err(|e| e.to_string())?;
+            let source = match rest {
+                [] => "None".to_owned(),
+                [name] => format!("Some({})", code(name)),
+                _ => return Err("InjectRepository expects an entity and optional connection name".into()),
+            };
+            args = tokens(format!("token = ::nest_sea::getRepositoryToken::<{}>({source})", code(entity))
+                .parse::<TokenStream>().map_err(|e| e.to_string())?);
+        }
         attrs.push(Attribute {
             name,
             args,
@@ -528,11 +574,11 @@ impl RegistrationType {
         self.static_call(method, &format!("{receiver}{comma}{args}"))
     }
 }
-pub type ParsedImpl = (RegistrationType, TokenStream, Vec<Method>, Vec<String>);
+pub type ParsedImpl = (RegistrationType, TokenStream, Vec<Method>, Vec<String>, Option<usize>);
 /// Parse complete Rust impl syntax, including braced const generic arguments,
 /// associated macros/types and arbitrary ordinary parameter patterns. Only
 /// nested Nest attributes are removed. Preserve bodies and ordinary attributes.
-pub fn parse_impl(input: TokenStream, infer_lifecycle: bool) -> ParseResult<ParsedImpl> {
+pub fn parse_impl(input: TokenStream, infer_lifecycle: bool, infer_constructor: bool) -> ParseResult<ParsedImpl> {
     use quote::ToTokens;
     use syn::{FnArg, ImplItem, Visibility};
     fn read_attrs(attrs: &[syn::Attribute]) -> ParseResult<Vec<Attribute>> {
@@ -548,6 +594,10 @@ pub fn parse_impl(input: TokenStream, infer_lifecycle: bool) -> ParseResult<Pars
     let mut item: syn::ItemImpl =
         syn::parse(input).map_err(|e| format!("expected provider impl: {e}"))?;
     let ty = RegistrationType::from_impl(&item)?;
+    let infer_constructor = infer_constructor && item.trait_.is_none()
+        && !item.items.iter().any(|member| matches!(member, ImplItem::Fn(method)
+            if method.attrs.iter().any(|a| attribute_name(a.path()) == "inject")));
+    let mut missing_parameter = None;
     let mut methods = Vec::new();
     let mut public_methods = Vec::new();
     for member in &mut item.items {
@@ -567,6 +617,36 @@ pub fn parse_impl(input: TokenStream, infer_lifecycle: bool) -> ParseResult<Pars
         };
         let name = method.sig.ident.to_string();
         let mut attrs = read_attrs(&method.attrs)?;
+        // Inspect new before discarding undecorated methods. Keep explicit
+        // constructors, inherited constructors and conditional helpers intact.
+        let sig = &method.sig;
+        if infer_constructor && name == "new" && sig.receiver().is_none()
+            && sig.unsafety.is_none() && sig.abi.is_none() && sig.variadic.is_none()
+            && sig.generics.params.is_empty() && !sig.inputs.is_empty()
+            && !attrs.iter().any(|a| matches!(a.name.as_str(), "cfg" | "cfg_attr")
+                || (ROUTE_ATTRS.contains(&a.name.as_str()) && a.name != "set_metadata"))
+            && matches!(&sig.output, syn::ReturnType::Type(_, out)
+                if matches!(&**out, syn::Type::Path(p) if p.path.is_ident("Self"))
+                || out.to_token_stream().to_string() == item.self_ty.to_token_stream().to_string())
+        {
+            let mut injectable = true;
+            let mut first_required = None;
+            for (index, arg) in sig.inputs.iter().enumerate() {
+                let FnArg::Typed(param) = arg else { continue };
+                let parameter_type = tokens(param.ty.to_token_stream().into());
+                let inner = wrapped_type(&parameter_type, "Option");
+                if inner.is_none() && !param.attrs.iter().any(|a| attribute_name(a.path()) == "optional") {
+                    first_required.get_or_insert(index);
+                }
+                let dep = inner.as_deref().unwrap_or(&parameter_type);
+                injectable &= wrapped_type(dep, "Arc").is_some() || wrapped_type(dep, "ForwardRef").is_some();
+            }
+            if injectable {
+                attrs.push(Attribute { name: "inject".into(), args: vec![], original: vec![] });
+            } else {
+                missing_parameter = first_required;
+            }
+        }
         let inferred = if infer_lifecycle
             && !attrs.iter().any(|a| {
                 a.name == "cfg"
@@ -699,7 +779,7 @@ pub fn parse_impl(input: TokenStream, infer_lifecycle: bool) -> ParseResult<Pars
             inferred_lifecycle: inferred.is_some(),
         });
     }
-    Ok((ty, item.into_token_stream().into(), methods, public_methods))
+    Ok((ty, item.into_token_stream().into(), methods, public_methods, missing_parameter))
 }
 pub fn append(input: TokenStream, generated: String) -> ParseResult<TokenStream> {
     let mut result = input;
@@ -743,6 +823,14 @@ pub fn class_metadata(opts: &mut BTreeMap<String, Tokens>) -> ParseResult<Vec<St
 }
 pub fn metadata_entry(args: &[TokenTree], method: Option<&str>) -> ParseResult<String> {
     let args = split(args);
+    if let [entry] = args.as_slice() {
+        syn::parse::<syn::Expr>(stream(entry)).map_err(|e| e.to_string())?;
+        let entry = code(entry);
+        return Ok(match method {
+            Some(method) => format!("({entry}).forMethod({method:?})"),
+            None => entry,
+        });
+    }
     if args.len() != 2 {
         return Err("metadata requires a string key and a MetadataValue expression".into());
     }

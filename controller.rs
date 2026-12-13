@@ -23,6 +23,9 @@ pub(crate) const VERBS: &[&str] = &[
     "request_mapping",
 ];
 fn string_or_list(t: &[proc_macro::TokenTree]) -> ParseResult<Vec<String>> {
+    if syn::parse::<syn::ExprPath>(stream(t)).is_ok() {
+        return Ok(vec![code(t)]);
+    }
     if let Ok(l) = literal(t) {
         return Ok(vec![l]);
     }
@@ -53,7 +56,7 @@ fn versions(t: &[proc_macro::TokenTree]) -> ParseResult<String> {
         })
         .collect::<ParseResult<Vec<_>>>()?;
     Ok(format!(
-        "Some({{ let mut versions = vec![{}]; let mut seen = ::std::collections::HashSet::new(); versions.retain(|version| seen.insert(version.clone())); versions }})",
+        "Some(::nest_core::common::Version(vec![{}]))",
         vals.join(",")
     ))
 }
@@ -62,6 +65,46 @@ fn strings(v: &[String]) -> String {
         .map(|x| format!("({x}).to_owned()"))
         .collect::<Vec<_>>()
         .join(",")
+}
+// The application supplies the combinator and decides how to handle errors.
+// Only a *Guards call with class arguments requests nested DI. Ordinary guard
+// values and calls with inline arguments retain their original expression.
+fn guard_composition(
+    ts: &[proc_macro::TokenTree],
+    registrations: &mut std::collections::BTreeSet<String>,
+    references: Option<&mut Vec<String>>,
+    method: Option<&str>,
+) -> ParseResult<Option<String>> {
+    let Some((last, path)) = ts.split_last() else { return Ok(None) };
+    let Some(args) = group(last, proc_macro::Delimiter::Parenthesis) else { return Ok(None) };
+    let Ok(function) = syn::parse::<syn::ExprPath>(stream(path)) else { return Ok(None) };
+    let Some(segment) = function.path.segments.last() else { return Ok(None) };
+    let name = segment.ident.to_string();
+    if !name.starts_with(char::is_uppercase) || !name.ends_with("Guards") {
+        return Ok(None);
+    }
+    let args = split_enhancers(&tokens(args.stream()))?;
+    let mut types = Vec::new();
+    for arg in args {
+        if arg.len() != 2 || !(ident(&arg[0], "Di") || ident(&arg[0], "di")) {
+            return Ok(None);
+        }
+        let Some(ty) = group(&arg[1], proc_macro::Delimiter::Parenthesis) else { return Ok(None) };
+        types.push(ty.stream().to_string());
+    }
+    if types.is_empty() {
+        return Ok(None);
+    }
+    if let Some(refs) = references {
+        for ty in &types {
+            refs.push(enhancer_reference("guards", method, None, &format!("Di({ty})"))?);
+        }
+    }
+    let guards = types.into_iter().map(|ty| {
+        registrations.insert(ty.clone());
+        format!("::nest_core::helpers::external_context_creator::native_external_enhancers::guard::<{ty}>(module.clone(), host.clone(), context.clone())")
+    }).collect::<Vec<_>>();
+    Ok(Some(format!("{}({})", code(path), guards.join(","))))
 }
 fn enhancer_list(
     class: &[String],
@@ -93,6 +136,12 @@ fn enhancer_list(
     }
     let mut values = Vec::new();
     for (index, (arg, ts)) in entries.into_iter().enumerate() {
+        if name == "use_guards" {
+            if let Some(call) = guard_composition(&ts, registrations, Some(references), method_name)? {
+                bindings.push(format!("::nest_core::helpers::context_utils::native_enhancers::Binding::Guard({index}, ::std::sync::Arc::new({{ let module = __nest_module.clone(); let host = __nest_host.clone(); move |context| {call} }}))"));
+                continue;
+            }
+        }
         references.push(enhancer_reference(name, method_name, parameter, &arg)?);
         if ts.len() == 2
             && matches!(&ts[0],proc_macro::TokenTree::Ident(i) if i.to_string()=="Di" || i.to_string()=="di")
@@ -236,7 +285,7 @@ pub fn generate(
         .remove("path")
         .map(|t| string_or_list(&t))
         .transpose()?
-        .unwrap_or_else(|| vec!["\"\"".into()]);
+        .unwrap_or_else(|| vec!["\"/\"".into()]);
     let version = options
         .remove("version")
         .map(|t| versions(&t))
@@ -337,18 +386,12 @@ pub fn generate(
                     format!("Some(const {{ let status: u16 = {expression}; assert!(status >= 300 && status <= 399, \"redirect status must be 3xx\"); status }})")
                 }
             } else {"None".into()};
-            Ok(format!("Some(::nest_core::router::router_response_controller::RedirectResponse {{ url: ({url}).to_owned(), statusCode: {status} }})"))
+            Ok(format!("Some(::nest_core::common::Redirect({url}, {status}))"))
         }).transpose()?.unwrap_or_else(||"None".into());
         let render = attr_one(&method.attrs, "render")?
-            .map(|a| literal(&a.args).map(|name| format!("Some(({name}).to_owned())")))
+            .map(|a| literal(&a.args).map(|name| format!("Some(::nest_core::common::Render({name}))")))
             .transpose()?
             .unwrap_or_else(|| "None".into());
-        if sse && redirect != "None" {
-            return Err("SSE and redirect cannot be combined".into());
-        }
-        if render != "None" && (sse || redirect != "None") {
-            return Err("render conflicts with SSE/redirect".into());
-        }
         let paths = if matches!(http.name.as_str(), "sse" | "request_mapping") {
             let mut opts = crate::parser::options(stream(&http.args), Some("path"))?;
             let limit = opts.remove("maxPendingDataLength");
@@ -452,7 +495,7 @@ pub fn generate(
                 let callback = code(&args[1]);
                 format!("{{ let callback = {callback}; move || callback().to_owned() }}")
             };
-            headers.push(format!("CustomHeader {{ name: ({name}).to_owned(), value: ::std::sync::Arc::new({value}) }}"));
+            headers.push(format!("::nest_core::common::Header({name}, {value})"));
         }
         let mut bindings = vec![];
         let mut params = vec![];
@@ -464,6 +507,7 @@ pub fn generate(
         let mut owned_decoder = false;
         let mut extracts = vec![];
         let mut handles_response = false;
+        let mut response_passthrough = false;
         for (i, p) in method.args.iter().enumerate() {
             let extraction = p
                 .attrs
@@ -515,8 +559,21 @@ pub fn generate(
             let mut schema = None;
             let mut option_pipes = Vec::new();
             let mut remaining = Vec::new();
+            let mut arguments = Vec::new();
             for part in split(&a.args) {
-                if part.len() >= 3 && punct(&part[1], '=') && ident(&part[0], "schema") {
+                if let [one] = part.as_slice()
+                    && let Some(object) = group(one, proc_macro::Delimiter::Brace)
+                    && (pipeable || kind == "Response")
+                {
+                    arguments.extend(split(&tokens(object.stream())));
+                } else {
+                    arguments.push(part);
+                }
+            }
+            for part in arguments {
+                let option = part.len() >= 3 && (punct(&part[1], '=')
+                    || (punct(&part[1], ':') && !punct(&part[2], ':')));
+                if option && ident(&part[0], "schema") {
                     if !pipeable {
                         return Err("schema requires a pipeable route parameter".into());
                     }
@@ -527,7 +584,7 @@ pub fn generate(
                     syn::parse::<syn::Expr>(stream(expression))
                         .map_err(|e| format!("invalid parameter schema: {e}"))?;
                     schema = Some(code(expression));
-                } else if part.len() >= 3 && punct(&part[1], '=') && ident(&part[0], "pipes") {
+                } else if option && ident(&part[0], "pipes") {
                     if !pipeable {
                         return Err("pipes require a pipeable route parameter".into());
                     }
@@ -541,6 +598,10 @@ pub fn generate(
                             .iter()
                             .map(|entry| code(entry)),
                     );
+                } else if pipeable && kind != "Custom" && !option
+                    && literal(&part).is_err() && !matches!(code(&part).as_str(), "json" | "native")
+                {
+                    option_pipes.extend(split_enhancers(&part)?.iter().map(|entry| code(entry)));
                 } else {
                     remaining.push(code(&part));
                 }
@@ -558,7 +619,7 @@ pub fn generate(
                 match a.args.as_slice() {
                     [] => false,
                     [name] if ident(name, "passthrough") => true,
-                    [name, eq, value] if ident(name, "passthrough") && punct(eq, '=') => {
+                    [name, eq, value] if ident(name, "passthrough") && (punct(eq, '=') || punct(eq, ':')) => {
                         if ident(value, "true") {
                             true
                         } else if ident(value, "false") {
@@ -576,6 +637,9 @@ pub fn generate(
             } else {
                 false
             };
+            if kind == "Response" && pass {
+                response_passthrough = true;
+            }
             if kind == "Next" || (kind == "Response" && !pass) {
                 handles_response = true;
             }
@@ -593,6 +657,7 @@ pub fn generate(
                     | "File"
                     | "Files"
             );
+            let native_mode = dto_kind && parts.first().is_some_and(|t| code(t) == "native");
             let json_mode = dto_kind && parts.first().is_some_and(|t| code(t) == "json");
             let next_control = kind == "Next" && code(&a.args) == "control";
             if kind == "SseSignal" && (!sse || !a.args.is_empty()) {
@@ -600,7 +665,7 @@ pub fn generate(
             }
             let data = if next_control {
                 "Some(\"control\".to_owned())".into()
-            } else if json_mode {
+            } else if json_mode || native_mode {
                 if parts.len() > 2 || (parts.len() == 2 && matches!(kind, "Session")) {
                     return Err(
                         "json decoding accepts one optional key for keyed parameters only".into(),
@@ -676,6 +741,8 @@ pub fn generate(
                 inner.as_deref().or(option.as_deref()).unwrap_or(&p.ty),
                 "Json",
             );
+            let dto = !native_mode && matches!(kind, "Body" | "Query" | "Param")
+                && (argument_type.ends_with("Dto") || argument_type.ends_with("DTO"));
             let conversion = if kind == "Next" {
                 if option.is_some() || (!a.args.is_empty() && !next_control) {
                     return Err(
@@ -690,7 +757,7 @@ pub fn generate(
                 format!(
                     "(*nativeRouteArgument::<::nest_core::router::route_params_factory::{ty}>(__nest_args[{i}].clone(), {i})?).clone()"
                 )
-            } else if json_mode || json_wrapper.is_some() {
+            } else if dto || json_mode || json_wrapper.is_some() {
                 if !dto_kind || (json_mode && json_wrapper.is_some()) {
                     return Err("use a value parameter with json for an owned/Arc DTO, or Json<T> without json".into());
                 }
@@ -794,7 +861,18 @@ pub fn generate(
             } else {
                 argument_type
             };
-            params.push(format!("ParamProperties {{ index: {i}, kind: RouteParamtypes::{kind}, data: {data}, metatype: Some(::std::any::TypeId::of::<{argument_type}>()), pipes: {param_pipes} }}"));
+            let param = match kind {
+                "File" => "UploadedFile",
+                "Files" => "UploadedFiles",
+                "Host" => "HostParam",
+                other => other,
+            };
+            let make = if matches!(kind, "Custom" | "SseSignal") {
+                format!("::nest_core::common::decorators::http::createPipesRouteParamDecorator(RouteParamtypes::{kind}, {i}, {data}, {param_pipes})")
+            } else {
+                format!("::nest_core::common::decorators::http::{param}({i}, {data}, {param_pipes})")
+            };
+            params.push(format!("ParamProperties {{ metatype: Some(::std::any::TypeId::of::<{argument_type}>()), ..{make} }}"));
             extracts.push(conversion);
         }
         let name = &method.name;
@@ -814,9 +892,7 @@ pub fn generate(
             "({name:?}.to_owned(), {})",
             http_factory(&method_layer)
         ));
-        if handles_response && (sse || redirect != "None" || render != "None") {
-            return Err("manual response conflicts with SSE/redirect/render".into());
-        }
+        handles_response &= !response_passthrough;
         let prepare_args = if owned_decoder {
             "let mut __nest_args = __nest_args;"
         } else {
@@ -840,35 +916,63 @@ pub fn generate(
             metadata.parameterSchemas = ::std::collections::BTreeMap::from([{schemas}]);
             metadata.parameterDecoders = ::std::collections::BTreeMap::from([{decoders}]);
             metadata.parameterValidators = ::std::collections::BTreeMap::from([{validators}]);
-            metadata.status = {status};
+            metadata.status = ({status}).map(::nest_core::common::HttpCode);
             metadata.headers = vec![{headers}];
             metadata.responseHandled = {handles_response};
+            metadata.responsePassthrough = {response_passthrough};
             metadata.enhancerBindings = vec![{bindings}];
             let mut filters = vec![];
             metadata.setNativeEnhancerLayers({class_layer}, {method_layer}, &mut filters);
-            metadata.redirect = {redirect}; metadata.renderTemplate = {render}; metadata.sse = {sse}; metadata.sseMaxPendingDataLength = {sse_limit};
+            metadata.redirect = {redirect}; metadata.renderTemplate = {render}; metadata.sse = {sse};
+            let paths = vec![{paths}];
+            let mapping = if {sse} {{
+                let stream = ::nest_core::common::SseWithMethod(paths, Some({verb:?}), {sse_limit});
+                metadata.sseMaxPendingDataLength = stream.maxPendingDataLength;
+                stream.route
+            }} else {{
+                ::nest_core::common::RequestMapping(paths, Some({verb:?}))
+            }};
             {custom_decorators}
-            RouteDefinition {{ path: vec![{paths}], requestMethod: {verb:?}.to_owned(), targetCallback: metadata, methodName: {name:?}.to_owned(), version: {version}, filters }}
+            RouteDefinition {{ path: mapping.path, requestMethod: mapping.method, targetCallback: metadata, methodName: {name:?}.to_owned(), version: {version}, filters }}
         }}"#,bindings=bindings.join(","),params=params.join(","),custom_params=custom_params.join(","),custom_decorators=custom_decorators.join("\n"),schemas=schemas.join(","),decoders=decoders.join(","),validators=validators.join(","),headers=headers.join(","),paths=strings(&paths)));
     }
     registrations.extend(layer_registrations.iter().cloned());
     let layer_registrations = layer_registrations.iter().map(|ty|format!("<{ty} as ::nest_core::interfaces::module_definition_interface::NativeInjectable>::provider()")).collect::<Vec<_>>().join(",");
     let class_factory = http_factory(&class_layer);
+    let (crud_metadata, crud_routes) = if let Some(resource) = options.remove("crud").filter(|_| mounts_http) {
+        let resource = code(&resource);
+        (
+            format!("let provider = provider.with_metadata(({resource}).metadata());"),
+            format!(r#"
+                let mut base = ({resource}).routes(__nest_module.clone(), {class_layer});
+                base.retain(|route| !declared.iter().any(|m| m.methodName == route.methodName));
+                for route in &mut base {{
+                    route.targetCallback.hostMatcher = __nest_host_matcher.clone();
+                }}
+                declared.extend(base);
+            "#),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let method_factories = method_factories.join(",");
     let references = references.join(",");
     Ok(format!(
         r#"
+        {crud_metadata}
         let provider = provider.with_enhancer_references(vec![{references}]);
         let provider = provider.with_http_enhancers(::nest_core::interfaces::module_definition_interface::NativeHttpEnhancerMetadata {{ registrations: vec![{layer_registrations}], class: {class_factory}, methods: ::std::collections::BTreeMap::from([{method_factories}]) }});
         let provider = provider.with_controller(::nest_core::interfaces::module_definition_interface::NativeControllerMetadata {{
             enhancers: vec![{registrations}], paths: vec![{paths}], version: {version}, host: {host}, hosts: vec![{hosts}], routes: |__nest_module| {{
                 use ::nest_core::router::paths_explorer::RouteDefinition;
                 use ::nest_core::router::router_execution_context::{{HandlerMetadata, ParamProperties, IntoNativeResponse, nativeRouteArgument, nativeOptionalRouteArgument}};
-                use ::nest_core::router::router_response_controller::CustomHeader;
                 use ::nest_core::pipes::params_token_factory::RouteParamtypes;
                 let __nest_host = InjectionToken::of::<{ty}>();
                 let __nest_host_matcher: Option<::nest_core::HostMatcher> = {host_matcher};
-                vec![{routes}]
+                #[allow(unused_mut)]
+                let mut declared: Vec<RouteDefinition> = vec![{routes}];
+                {crud_routes}
+                declared
             }},
         }});
     "#,
@@ -917,14 +1021,21 @@ pub(crate) fn generate_external_for(
         for (field, binder, list) in lists {
             let mut values = Vec::new();
             for expression in list {
-                if !already_recorded(field) {
-                    references.push(enhancer_reference(field, method, None, &expression)?);
-                }
                 let ts = tokens(
                     expression
                         .parse()
                         .map_err(|_| "invalid external enhancer expression")?,
                 );
+                if field == "guards" {
+                    let refs = (!already_recorded(field)).then_some(&mut *references);
+                    if let Some(call) = guard_composition(&ts, registrations, refs, method)? {
+                        values.push(call);
+                        continue;
+                    }
+                }
+                if !already_recorded(field) {
+                    references.push(enhancer_reference(field, method, None, &expression)?);
+                }
                 let is_di = ts.len() == 2 && (ident(&ts[0], "Di") || ident(&ts[0], "di"));
                 let value = if is_di {
                     let ty = group(&ts[1], proc_macro::Delimiter::Parenthesis)
