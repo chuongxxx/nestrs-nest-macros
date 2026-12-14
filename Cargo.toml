@@ -8,6 +8,7 @@ repository = "https://github.com/nestrust/nestrs-nest-macros"
 homepage = "https://github.com/nestrust/nestrs-nest-macros"
 documentation = "https://docs.rs/nestrs-nest-macros"
 readme = "README.md"
+exclude = ["/AGENTS.md"]
 description = "Native compile-time Nest Core registration macros"
 
 [lib]
