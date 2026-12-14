@@ -10,6 +10,8 @@ mod controller_impl;
 mod idempotent_decorator;
 #[path = "module.rs"]
 mod module_impl;
+#[path="decorators/message-pattern.decorator.rs"]
+mod message_pattern;
 #[path = "parser.rs"]
 mod parser;
 #[path = "provider.rs"]
@@ -38,7 +40,7 @@ pub fn Injectable(args: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn Controller(args: TokenStream, input: TokenStream) -> TokenStream {
     expand(conditional::expand(args, input, |args, input| {
-        provider::expand(args, input, true)
+        message_pattern::expand(args,input)
     }))
 }
 #[proc_macro_attribute]
