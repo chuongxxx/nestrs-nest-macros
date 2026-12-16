@@ -16,6 +16,10 @@ name = "nest_macros"
 proc-macro = true
 path = "index.rs"
 
+[features]
+# Emit serializable return-type metadata for the optional Swagger scanner.
+swagger-response-metadata = []
+
 [dependencies]
 heck = "0.5"
 proc-macro2 = "1"

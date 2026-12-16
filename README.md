@@ -59,3 +59,12 @@ impl Echo {
     }
 }
 ```
+
+### Swagger return-type metadata
+
+Enable the optional `swagger-response-metadata` feature to expose named HTTP
+handler return types to a compatible Swagger scanner. It adds controller
+metadata only; it does not change argument binding or HTTP serialization.
+Opaque returns, SSE, redirects, templates and manually handled responses do
+not expose an automatic schema. Swagger applications can explicitly describe
+those responses. The default macro expansion does not enable this feature.
