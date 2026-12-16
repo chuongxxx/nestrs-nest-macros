@@ -4,6 +4,20 @@ Native compile-time Nest Core registration macros.
 
 [Framework and examples](https://github.com/nestrust/nestrs-nest).
 
+## Install
+
+For a normal NestRS application, start with [Core](https://crates.io/crates/nestrs-nest);
+it re-exports the controller and module attributes. A separate direct dependency
+is useful to opt in to Swagger response metadata:
+
+```toml
+[dependencies]
+nestrs-nest = "0.2.3"
+nestrs-nest-macros = { version = "0.2.3", features = ["swagger-response-metadata"] }
+```
+
+The procedural macro crate alone does not provide an HTTP runtime.
+
 The parser accepts static types and module expressions in one `imports` list.
 Providers accept classes and descriptors in declaration order. This illustrates
 the declaration syntax under review. It has not been compiled.
@@ -75,3 +89,19 @@ metadata only; it does not change argument binding or HTTP serialization.
 Opaque returns, SSE, redirects, templates and manually handled responses do
 not expose an automatic schema. Swagger applications can explicitly describe
 those responses. The default macro expansion does not enable this feature.
+
+## Publishing (maintainers)
+
+The [release workflow](https://github.com/nestrust/nestrs-nest-macros/actions/workflows/release.yml)
+tests pull requests and pushes to `main`. Only upstream `main` can publish.
+In crates.io **Settings → Trusted Publishing** for
+[nestrs-nest-macros](https://crates.io/crates/nestrs-nest-macros/settings),
+register GitHub organization `nestrust`, repository `nestrs-nest-macros`, and workflow
+file `release.yml`. Leave the GitHub environment blank. No long-lived token
+is needed.
+
+Bump the version in `Cargo.toml` for a release and update the lockfile when
+it changes. Existing versions are skipped; a yanked version needs a new version.
+If an upstream dependency release is pending, wait for its version on crates.io,
+then rerun the workflow on `main` with **Run workflow**.
+A passing pull request never publishes a crate.
