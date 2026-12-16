@@ -419,6 +419,8 @@ pub struct Method {
     pub receiver: bool,
     pub asynchronous: bool,
     pub inferred_lifecycle: bool,
+    #[cfg(feature = "swagger-response-metadata")]
+    pub return_type: Option<Tokens>,
 }
 pub const ROUTE_ATTRS: &[&str] = &[
     "get",
@@ -769,6 +771,22 @@ pub fn parse_impl(input: TokenStream, infer_lifecycle: bool, infer_constructor: 
         let call_name = format!("{}{}", name, specialization.call_suffix);
         attrs.retain(|a| a.name != "instantiate");
         specialization.descriptor_attributes(&mut attrs)?;
+        // `impl Trait` and explicit late-bound lifetimes cannot be named
+        // in generated registration code; their runtime behavior is unchanged.
+        #[cfg(feature = "swagger-response-metadata")]
+        let return_type = match &method.sig.output {
+            syn::ReturnType::Type(_, out) => {
+                let raw = out.to_token_stream().to_string();
+                if raw.contains('\'') || raw.split_whitespace().any(|word| word == "impl") {
+                    None
+                } else {
+                    specialization
+                        .argument_type(&tokens(out.to_token_stream().into()))
+                        .ok()
+                }
+            }
+            _ => None,
+        };
         methods.push(Method {
             name,
             call_name,
@@ -777,6 +795,8 @@ pub fn parse_impl(input: TokenStream, infer_lifecycle: bool, infer_constructor: 
             receiver,
             asynchronous: method.sig.asyncness.is_some(),
             inferred_lifecycle: inferred.is_some(),
+            #[cfg(feature = "swagger-response-metadata")]
+            return_type,
         });
     }
     Ok((ty, item.into_token_stream().into(), methods, public_methods, missing_parameter))

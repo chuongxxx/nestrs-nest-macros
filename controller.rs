@@ -332,6 +332,8 @@ pub fn generate(
         &mut references,
     )?;
     let mut method_factories = Vec::new();
+    #[cfg(feature = "swagger-response-metadata")]
+    let mut response_metadata = Vec::new();
     for method in methods {
         let http = method
             .attrs
@@ -900,6 +902,17 @@ pub fn generate(
             extracts.push(conversion);
         }
         let name = &method.name;
+        #[cfg(feature = "swagger-response-metadata")]
+        if let Some(returns) = method.return_type.as_ref().filter(|_| {
+            mounts_http && !sse && !handles_response && redirect == "None" && render == "None"
+        }) {
+            let returns = code(returns);
+            response_metadata.push(format!(r#"::nest_core::interfaces::module_definition_interface::NativeMetadataEntry {{
+                key: "nest:swaggerResponseTypeName".to_owned(),
+                method: Some({name:?}.to_owned()),
+                value: ::nest_core::common::MetadataValue::String(::std::any::type_name::<{returns}>().to_owned())
+            }}"#));
+        }
         let invocation = format!(
             "{}{}",
             registration_type.receiver_call(&method.call_name, "&*controller", &extracts.join(",")),
@@ -988,9 +1001,17 @@ pub fn generate(
     };
     let method_factories = method_factories.join(",");
     let references = references.join(",");
+    #[cfg(feature = "swagger-response-metadata")]
+    let response_metadata = format!(
+        "let provider = provider.with_metadata(vec![{}]);",
+        response_metadata.join(",")
+    );
+    #[cfg(not(feature = "swagger-response-metadata"))]
+    let response_metadata = "";
     Ok(format!(
         r#"
         {crud_metadata}
+        {response_metadata}
         let provider = provider.with_enhancer_references(vec![{references}]);
         let provider = provider.with_http_enhancers(::nest_core::interfaces::module_definition_interface::NativeHttpEnhancerMetadata {{ registrations: vec![{layer_registrations}], class: {class_factory}, methods: ::std::collections::BTreeMap::from([{method_factories}]) }});
         let provider = provider.with_controller(::nest_core::interfaces::module_definition_interface::NativeControllerMetadata {{

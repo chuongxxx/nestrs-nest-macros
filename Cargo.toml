@@ -17,6 +17,8 @@ proc-macro = true
 path = "index.rs"
 
 [features]
+# Emit serializable return-type metadata for the optional Swagger scanner.
+swagger-response-metadata = []
 # Opt in only from a Core release providing the new native binding helpers.
 typed-http-binding = []
 
