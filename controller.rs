@@ -504,6 +504,7 @@ pub fn generate(
         let mut schemas = vec![];
         let mut decoders = vec![];
         let mut validators = vec![];
+        let mut validations = vec![];
         let mut owned_decoder = false;
         let mut extracts = vec![];
         let mut handles_response = false;
@@ -741,8 +742,18 @@ pub fn generate(
                 inner.as_deref().or(option.as_deref()).unwrap_or(&p.ty),
                 "Json",
             );
-            let dto = !native_mode && matches!(kind, "Body" | "Query" | "Param")
+            let bind_dto = !native_mode && matches!(kind, "Body" | "Query" | "Param");
+            let auto = cfg!(feature = "typed-http-binding") && bind_dto;
+            let legacy_dto = !cfg!(feature = "typed-http-binding") && bind_dto
                 && (argument_type.ends_with("Dto") || argument_type.ends_with("DTO"));
+            let validation_type = json_wrapper.as_ref().map_or_else(|| argument_type.clone(), |wrapped| code(wrapped));
+            if auto {
+                let optional = option.is_some();
+                validations.push(format!(r#"{{ use ::nest_core::helpers::json_value::AutoRouteValidation as _;
+                    (&&::nest_core::helpers::json_value::AutoRouteArgument::<{validation_type}>(::std::marker::PhantomData))
+                        .validation({optional}).map(|hint| ({i}, hint))
+                }}"#));
+            }
             let conversion = if kind == "Next" {
                 if option.is_some() || (!a.args.is_empty() && !next_control) {
                     return Err(
@@ -757,7 +768,7 @@ pub fn generate(
                 format!(
                     "(*nativeRouteArgument::<::nest_core::router::route_params_factory::{ty}>(__nest_args[{i}].clone(), {i})?).clone()"
                 )
-            } else if dto || json_mode || json_wrapper.is_some() {
+            } else if legacy_dto || json_mode || json_wrapper.is_some() {
                 if !dto_kind || (json_mode && json_wrapper.is_some()) {
                     return Err("use a value parameter with json for an owned/Arc DTO, or Json<T> without json".into());
                 }
@@ -788,6 +799,18 @@ pub fn generate(
                     format!(
                         "::nest_core::helpers::json_value::{extract}::<{argument_type}>(&mut __nest_args, {i})?"
                     )
+                }
+            } else if auto {
+                let marker = format!("::nest_core::helpers::json_value::AutoRouteArgument::<{argument_type}>(::std::marker::PhantomData)");
+                let optional = option.is_some();
+                validators.push(format!("({i}, (|value| {{ use ::nest_core::helpers::json_value::AutoRouteDecode as _; (&&{marker}).decode(value, {optional}) }}) as ::nest_core::router::router_execution_context::ParamDecoder)"));
+                if inner.is_some() {
+                    let extract = if optional { "nativeOptionalRouteArgument" } else { "nativeRouteArgument" };
+                    format!("{extract}::<{argument_type}>(__nest_args[{i}].clone(), {i})?")
+                } else {
+                    owned_decoder = true;
+                    let extract = if optional { "take_optional" } else { "take" };
+                    format!("{{ use ::nest_core::helpers::json_value::AutoRouteTake as _; (&&{marker}).{extract}(&mut __nest_args, {i})? }}")
                 }
             } else {
                 // Client-derived values are checked before the application handler
@@ -872,7 +895,8 @@ pub fn generate(
             } else {
                 format!("::nest_core::common::decorators::http::{param}({i}, {data}, {param_pipes})")
             };
-            params.push(format!("ParamProperties {{ metatype: Some(::std::any::TypeId::of::<{argument_type}>()), ..{make} }}"));
+            let metatype = if auto && json_wrapper.is_some() { validation_type } else { argument_type };
+            params.push(format!("ParamProperties {{ metatype: Some(::std::any::TypeId::of::<{metatype}>()), ..{make} }}"));
             extracts.push(conversion);
         }
         let name = &method.name;
@@ -898,6 +922,12 @@ pub fn generate(
         } else {
             ""
         };
+        let validation_metadata = if validations.is_empty() {
+            String::new()
+        } else {
+            format!("metadata.parameterValidation = [{validations}].into_iter().flatten().collect();",
+                validations = validations.join(","))
+        };
         routes.push(format!(r#"{{
             let module = __nest_module.clone();
             let mut metadata = HandlerMetadata::new({name:?}, ::std::sync::Arc::new(move |_, __nest_response, context, __nest_args| {{
@@ -916,6 +946,7 @@ pub fn generate(
             metadata.parameterSchemas = ::std::collections::BTreeMap::from([{schemas}]);
             metadata.parameterDecoders = ::std::collections::BTreeMap::from([{decoders}]);
             metadata.parameterValidators = ::std::collections::BTreeMap::from([{validators}]);
+            {validation_metadata}
             metadata.status = ({status}).map(::nest_core::common::HttpCode);
             metadata.headers = vec![{headers}];
             metadata.responseHandled = {handles_response};

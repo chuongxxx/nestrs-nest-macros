@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-nest-macros"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -15,6 +15,10 @@ description = "Native compile-time Nest Core registration macros"
 name = "nest_macros"
 proc-macro = true
 path = "index.rs"
+
+[features]
+# Opt in only from a Core release providing the new native binding helpers.
+typed-http-binding = []
 
 [dependencies]
 heck = "0.5"
