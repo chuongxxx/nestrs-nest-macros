@@ -32,11 +32,18 @@ Module expressions must implement Core's `IntoModuleDefinition`. Core also await
 implementation. Bare PascalCase enhancer paths request DI. Wrap a value in
 parentheses to bypass class inference.
 
-For `#[Body]`, `#[Query]` and `#[Param]`, type names ending in `Dto` or `DTO`
-select Serde decoding. Use `#[Body(native)]` for an application type supplied
-directly by a pipe without a Serde implementation. An explicit `json` marker
-or `Json<T>` works independently of this naming convention. Parameter pipes
-can be positional or declared with `#[Param("id", { pipes: [ParseUUIDPipe] })]`.
+When Core enables `typed-http-binding`, Rust types used by `#[Body]`,
+`#[Query]` and `#[Param]` and implementing Serde
+deserialization are decoded automatically when the transport or a pipe has
+not already supplied the typed value. Names and type aliases have no special
+meaning. Use `#[Body(native)]` to opt out of Serde decoding, or
+`#[Body(json)]` / `Json<T>` to require it explicitly. Parameter pipes run
+first. When a typed parameter implements both Serde and `validator::Validate`,
+an installed `ValidationPipe` picks up its rules without a per-type registry
+entry. Custom explicit pipe registration overrides the inferred rules.
+Use `Arc<T>` when a pipe shares a non-`Clone` value with the handler.
+Older Core releases keep the legacy binding mode. Parameter pipes can be positional or declared with
+`#[Param("id", { pipes: [ParseUUIDPipe] })]`.
 
 ## WebSocket gateways
 
