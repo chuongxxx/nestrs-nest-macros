@@ -105,3 +105,24 @@ it changes. Existing versions are skipped; a yanked version needs a new version.
 If an upstream dependency release is pending, wait for its version on crates.io,
 then rerun the workflow on `main` with **Run workflow**.
 A passing pull request never publishes a crate.
+
+## Class middleware (0.2.4)
+
+Use `middleware = true` on the module and import `nest_macros::Configure`.
+The consumer can apply a class path directly. Core binds it to the request
+context with the same DI and error handling as `applyClass::<T>()?`.
+
+```rust,ignore
+impl NestModule for AppModule {
+    #[Configure]
+    fn configure(&self, consumer: &mut MiddlewareBuilder) -> Result<(), String> {
+        consumer.apply(TrimMiddleware).forRoutes("*")?;
+        Ok(())
+    }
+}
+```
+
+A single path starting with an uppercase final identifier is a class.
+Lowercase callbacks and expressions retain normal `apply` semantics.
+The attribute supplies Core's unused ModuleRef parameter. Use the original
+three-argument method without the attribute when using ModuleRef explicitly.
