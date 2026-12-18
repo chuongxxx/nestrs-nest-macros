@@ -162,3 +162,15 @@ pub fn Catch(args: TokenStream, input: TokenStream) -> TokenStream {
         Ok(quote::quote!(#item).into())
     }))
 }
+
+/// Bind class middleware through Core's request-aware DI in NestModule::configure.
+#[proc_macro_attribute]
+pub fn Configure(args: TokenStream, input: TokenStream) -> TokenStream {
+    syn::parse_macro_input!(args as syn::parse::Nothing);
+    let method = syn::parse_macro_input!(input as syn::ImplItemFn);
+    configure::expand(method)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+mod configure;
